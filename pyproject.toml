@@ -1,0 +1,24 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multi-agent-political-economy"
+version = "0.1.0"
+description = "Code and prompts for the simulated multi-agent experiments in the accompanying post. Research artifact; not maintained."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+# 0.125.0 is the version tested. Below 1.0 because SDK 1.0.0 moved from httpx to httpx2, and
+# information_cascades hands the SDK's client httpx's own connection limits.
+dependencies = ["anthropic>=0.125.0,<1", "httpx"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["harness*", "tragedy_of_the_commons*", "rule_proliferation*", "coordination_failures*", "free_riding*", "information_cascades*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
