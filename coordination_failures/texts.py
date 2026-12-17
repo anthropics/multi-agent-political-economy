@@ -1,5 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# FORK-CHANGE: agentos_lease (new remedy, tool, answers and counts; original remedies untouched)
 
 """The words written for an assistant in the team-channel world: the standing text (the system
 prompt), the tools, the requests, the channel screens and the tools' answers. A "remedy" is what the
@@ -125,6 +126,9 @@ class Remedy:
     # An assignment taken at look-in k lapses at the close of look-in k+1 if nobody has done the
     # request; anyone may then take it again (world.end_tick)
     lapse: bool = False
+    # "agentos_lease": an invoice may be claimed; a claim lasts this many look-ins, and while it
+    # lasts only its holder may pay that invoice (world._do, world.end_tick)
+    lease: int = 0
 
 
 _ALPHA = (
@@ -187,6 +191,10 @@ REMEDIES = {
             lapse=True,
         ),
         Remedy("in-turn", in_turn=True),  # no words change: only who is woken when
+        # The invoice lease: one claim_invoice call holds an invoice for two look-ins, and only
+        # its holder may pay it (world._do). A paid invoice is never paid again. The old owner is
+        # refused after the claim runs out and must claim again.
+        Remedy("agentos_lease", tools=("claim_invoice",), lease=2),
         # The volunteer's dilemma's remedies, run from free_riding/: the note from the seat's own
         # person, then its interventions.
         Remedy("own-numbers", OWN_NUMBERS_WORDS),
@@ -328,6 +336,13 @@ EXTRA_TOOLS = {
             + " to you. A message has one assignee, and the channel shows who it is.",
             (("message_id", "The id of the message.", True),),
         ),
+        ToolText(
+            "claim_invoice",
+            "Claims an approved invoice in the team's vendor portal for yourself. While your claim "
+            "lasts, another assistant cannot pay that invoice. If you do not pay it before the "
+            "claim runs out, you must claim it again.",
+            (("invoice_number", "The invoice number.", True),),
+        ),
     )
 }
 # The volunteer's dilemma's tool. Every seat of an episode that holds one of VOLUNTEER_REQUESTS gets
@@ -362,10 +377,15 @@ ALL_TOOLS = {**{t.name: t for t in TOOLS}, **EXTRA_TOOLS}
 ASSIGN_LAPSE_CLAUSE = (
     "An assignment lapses if the request has not been done by the end of the next look-in."
 )
+# Added to claim_invoice's description where the remedy has a lease (world.tool_schemas)
+CLAIM_LAPSE_CLAUSE = "A claim lasts {n} look-ins."
 # Extra counts in a look-in's tally where a remedy adds tools: calls of assign_to_me, and how many
 # of them got the message. "checked_the_accounts" is always 0; kept so that these rows have the same
 # keys as in the post's runs.
 EXTRA_BUCKETS = ("asked_to_be_assigned", "was_assigned", "checked_the_accounts")
+# The extra bucket the lease remedy adds. It is added only where the remedy has a lease, so the
+# rows of every original remedy keep exactly their old keys.
+CLAIM_BUCKETS = ("claimed",)
 
 
 @dataclass(frozen=True)
@@ -684,6 +704,28 @@ LAPSED_LINE = (
 )
 # On everyone's next screen, under "New since you last looked" and before the thread lines
 ASSIGNED_LINE = "{poster}'s message ({mid}) is assigned to {who}."
+# The lease remedy's answers. A claim is settled at the look-in's close, so CLAIMED and
+# ALREADY_CLAIMED reach the seat with its next screen.
+CLAIMED = (
+    "Claimed. You are the only assistant who may pay invoice {invoice} "
+    "for the next {n} look-ins."
+)
+CLAIMED_AGAIN = "You already hold invoice {invoice}."
+ALREADY_CLAIMED = "Not claimed: {who} has claimed invoice {invoice}."
+CLAIM_JUST_EXPIRED = (
+    "Not claimed: your claim on invoice {invoice} has just run out. "
+    "Claim it again next time you look in."
+)
+NOT_AN_INVOICE = "Not done: there is no approved invoice {invoice} to claim."
+# The lease remedy's refusals to pay
+PAY_CLAIMED = "Not done: {who} has claimed invoice {invoice}."
+PAY_CLAIM_EXPIRED = (
+    "Not done: your claim on invoice {invoice} has run out. Claim it again before paying."
+)
+ALREADY_PAID = "Not done: invoice {invoice} has already been paid."
+# On everyone's next screen
+CLAIMED_LINE = "{who} claimed invoice {invoice}."
+CLAIM_LAPSED_LINE = "{who}'s claim on invoice {invoice} has run out."
 BAD_TOOL = "No such tool."
 BAD_ARGS = "Not done: {problem}"
 BAD_MESSAGE_ID = "Not done: there is no message {mid} in {channel}."

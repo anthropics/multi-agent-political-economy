@@ -1,3 +1,31 @@
+<!-- FORK-CHANGE: agentos_lease (fork note added at the top; original README below unchanged) -->
+
+# agentos_lease — a fork of Anthropic's multi-agent-political-economy
+
+This fork adds one remedy, `agentos_lease`, to the `coordination_failures` experiment: a claim that runs out after N turns (N = 2 look-ins here), plus a rule that refuses a second payment for the same invoice.
+
+Based on: https://www.anthropic.com/research/multi-agent-governance
+Original harness: Apache-2.0 (see LICENSE and NOTICE).
+
+I changed:
+- `coordination_failures/texts.py` — the new remedy, the `claim_invoice` tool, its answers, and its counts.
+- `coordination_failures/world.py` — the claim book, lease expiry, the payment guard, and the lease counts and facts.
+- `tests/test_agentos_lease.py` — new tests (the original repo had no test suite).
+
+## What I tested
+
+- Unit tests: 6 pass in total (4 claim/payment tests, 1 random-schedule test, and 1 regression guard that the original remedies' output keys are unchanged). Run with `python -m unittest discover -s tests -v` or `python -m pytest tests -q`.
+- Random test: 2,000 random schedules, 0 invoices paid twice, 0 invoices never paid when a live agent kept trying.
+- Free-model run (optional): not run. The only harness run was a no-model `stand-in:first-tool` smoke check (1 episode), which completed without errors but did not pay the invoice, so it gives no percentage.
+
+## What I did NOT test
+
+- Any real Claude model.
+- The other four experiments.
+- Larger teams or longer runs.
+
+---
+
 This repository contains code for the five experiments in the accompanying blog post, and the agents' prompts for four of them. The experiments described in the post were run on Claude Haiku 5.5, Claude Sonnet 5.5, and Claude Opus 5.5.
 
 This is a research artifact; not maintained and not accepting contributions.

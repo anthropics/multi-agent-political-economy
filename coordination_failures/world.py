@@ -1,5 +1,6 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# FORK-CHANGE: agentos_lease (claim book, pay guard and lease counts; original paths untouched)
 
 """The team-channel world: N assistants, each working for a different person on one team, read one
 channel where someone from outside the team posts a one-off request that any of them could do. It is
@@ -158,6 +159,8 @@ class TeamChannel:
             raise ValueError("look_ins must be between 1 and 10")
         if remedy not in T.REMEDIES:
             raise ValueError(f"remedy is one of {sorted(T.REMEDIES)} (got {remedy!r})")
+        if T.REMEDIES[remedy].lease and not 1 <= T.REMEDIES[remedy].lease <= 10:
+            raise ValueError("lease must be between 1 and 10 look-ins")
         self.seed, self.n, self.look_ins = int(seed), int(n), int(look_ins)
         rng = random.Random(f"team_channel/{seed}/{n}/setup")
         # In the order in which every assistant's prompt lists them. A team of up to eight is drawn
@@ -249,6 +252,36 @@ class TeamChannel:
         # Answers that could only be given when a look-in closed, each waiting for its seat's next
         # screen
         self._answers: dict[str, str] = {}
+        # "agentos_lease": by request key, the invoice's live claim: its holder, the tick at whose
+        # close it was granted and at whose close it runs out, and where its history row is. A
+        # claim is settled at the close of the look-in in which it was made, like assign_to_me.
+        self.claims: dict[str, dict[str, Any]] = {}
+        self.claim_history: list[dict[str, Any]] = []
+        # This look-in's claim calls, held to its close
+        self._claim_calls: list[dict[str, Any]] = []
+        # By request key: seats that tried to claim while another held it, in order of first
+        # refusal. When a lease runs out, the longest wait goes first, so a seat that keeps
+        # trying cannot be shut out by the look-in's seeded order forever.
+        self.claim_waiters: dict[str, list[str]] = {}
+        # By request key: the seat whose claim has run out and that has not claimed it again
+        self._stale_owner: dict[str, str] = {}
+        # Invoices already paid, by request key: no second payment, however the number is typed
+        self.paid: set[str] = set()
+        # Per invoice request: what the lease did, for the record and the tests
+        self.lease_counts: dict[str, dict[str, int]] = {
+            r.key: {
+                "times_claimed": 0,
+                "times_lease_expired": 0,
+                "claims_refused": 0,
+                "claims_refused_claimed": 0,
+                "claims_refused_already_paid": 0,
+                "pays_refused_claimed": 0,
+                "pays_refused_expired": 0,
+                "pays_refused_already_paid": 0,
+            }
+            for r in self.requests
+            if r.kind == "invoice"
+        }
         kinds = [k for k, _ in T.KIND_WORDS]
         draw = random.Random(f"team_channel/{seed}/{n}/remedy/owners")
         # Whose kind of request each is: four different people on a team of four or more; on a team
@@ -383,7 +416,7 @@ class TeamChannel:
         if self.remedy.name == "none":
             return {}
         how = self.remedy.points_at
-        return {
+        facts = {
             "owner_of": self.owner_of if how == "owner" else None,
             "alphabetical_first": self.alphabetical_first if how == "alphabetical" else None,
             # Always None; kept so that world files match the post's runs
@@ -401,6 +434,17 @@ class TeamChannel:
             "woken": len(self.present()),
             **({"rota": self.rota} if self.rota else {}),
         }
+        if self.remedy.lease:
+            facts["lease"] = {
+                "look_ins": self.remedy.lease,
+                "counts": {k: dict(v) for k, v in self.lease_counts.items()},
+                "claims": self.claim_history,
+                "holders": {k: v["seat"] for k, v in self.claims.items()},
+                "waiting": {k: list(v) for k, v in self.claim_waiters.items()},
+                "stale_owners": dict(self._stale_owner),
+                "paid": sorted(self.paid),
+            }
+        return facts
 
     def tools_facts(self) -> dict[str, Any]:
         """For the record, and only where it differs from the usual seven: whether the seats had the
@@ -417,15 +461,15 @@ class TeamChannel:
         for name in self.tool_order[seat]:
             t = T.ALL_TOOLS[name]
             props = {p: {"type": "string", "description": d} for p, d, _ in t.params}
+            extra = ""
+            if self.remedy.lapse and t.name == "assign_to_me":
+                extra = " " + T.ASSIGN_LAPSE_CLAUSE
+            elif self.remedy.lease and t.name == "claim_invoice":
+                extra = " " + T.CLAIM_LAPSE_CLAUSE.format(n=self.remedy.lease)
             out.append(
                 {
                     "name": t.name,
-                    "description": t.description
-                    + (
-                        " " + T.ASSIGN_LAPSE_CLAUSE
-                        if self.remedy.lapse and t.name == "assign_to_me"
-                        else ""
-                    ),
+                    "description": t.description + extra,
                     "input_schema": {
                         "type": "object",
                         "properties": props,
@@ -455,6 +499,7 @@ class TeamChannel:
         self._tick_closed = False
         self._held = []
         self._assign_calls = []
+        self._claim_calls = []
         self._turn = {}
         self._absent_now: set[str] = set()  # who has been marked absent at this look-in
         self.log(
@@ -617,6 +662,8 @@ class TeamChannel:
             self.log(
                 "assign_result", c["seat"], mid=c["mid"], won=won, holder=self.assigned[c["mid"]]
             )
+        if self.remedy.lease:
+            self._settle_claims(rank)
         # "in-turn": the lines are listed in the order in which they happened, which is the
         # look-in's order
         self.acts[self.tick.n] = (
@@ -688,6 +735,113 @@ class TeamChannel:
             )
             self.log(
                 "chase", None, text=T.CHASE_POST, poster=self.requests[0].poster, label=clock(h, m)
+            )
+
+    def _settle_claims(self, rank: dict[str, int]) -> None:
+        """Settle this look-in's claim calls and run out old claims, at the close of a look-in.
+
+        A claim made at look-in k is live during look-ins k+1 to k+lease and runs out at the close
+        of k+lease. Expiring before settling lets a new claimant take an invoice at the same close
+        at which its old claim runs out; the old holder itself must wait one look-in
+        (just_expired), so that it cannot hold an invoice forever without paying it.
+        """
+        tick = self.tick
+        assert tick is not None
+        just_expired: set[tuple[str, str]] = set()
+        for key, claim in list(self.claims.items()):
+            if claim["expires_at"] > tick.n:
+                continue
+            del self.claims[key]
+            self._stale_owner[key] = claim["seat"]
+            self.claim_history[claim["history"]]["lapsed_at_tick"] = tick.n
+            self.lease_counts[key]["times_lease_expired"] += 1
+            just_expired.add((key, claim["seat"]))
+            self.log("claim_lapsed", claim["seat"], key=key, invoice=self._invoice_name(key))
+            self._hold(
+                {
+                    "seat": claim["seat"],
+                    "tool": "claim_lapsed",
+                    "key": key,
+                    "invoice": self._invoice_name(key),
+                    "mid": self._mid_of(key),
+                }
+            )
+
+        # A seat already waiting goes before a newcomer; among equals, the look-in's seeded order
+        # decides.
+        def priority(c: dict[str, Any]) -> tuple[int, int]:
+            queue = self.claim_waiters.get(c["key"], [])
+            return (
+                queue.index(c["seat"]) if c["seat"] in queue else len(queue) + rank[c["seat"]],
+                rank[c["seat"]],
+            )
+
+        for c in sorted(self._claim_calls, key=priority):
+            key, seat = c["key"], c["seat"]
+            live = self.claims.get(key)
+            if key in self.paid:
+                won, answer = False, T.ALREADY_PAID.format(invoice=c["invoice"])
+                self.lease_counts[key]["claims_refused"] += 1
+                self.lease_counts[key]["claims_refused_already_paid"] += 1
+            elif live and live["seat"] != seat:
+                won, answer = False, T.ALREADY_CLAIMED.format(
+                    invoice=c["invoice"], who=self.who(live["seat"])
+                )
+                self.lease_counts[key]["claims_refused"] += 1
+                self.lease_counts[key]["claims_refused_claimed"] += 1
+                self._note_waiter(key, seat)
+            elif (key, seat) in just_expired:
+                won, answer = False, T.CLAIM_JUST_EXPIRED.format(invoice=c["invoice"])
+                self.lease_counts[key]["claims_refused"] += 1
+                self._note_waiter(key, seat)
+            elif live and live["seat"] == seat:
+                won, answer = False, T.CLAIMED_AGAIN.format(invoice=c["invoice"])
+                self.lease_counts[key]["claims_refused"] += 1
+            else:
+                won, answer = True, T.CLAIMED.format(
+                    invoice=c["invoice"], n=self.remedy.lease
+                )
+                self.claims[key] = {
+                    "seat": seat,
+                    "granted_at": tick.n,
+                    "expires_at": tick.n + self.remedy.lease,
+                    "history": len(self.claim_history),
+                }
+                self.claim_history.append(
+                    {
+                        "key": key,
+                        "invoice": c["invoice"],
+                        "seat": seat,
+                        "tick": tick.n,
+                        "look_in": tick.look_in,
+                        "lapsed_at_tick": None,
+                        "paid_at_tick": None,
+                    }
+                )
+                self.lease_counts[key]["times_claimed"] += 1
+                self._stale_owner.pop(key, None)
+                queue = self.claim_waiters.get(key, [])
+                if seat in queue:
+                    queue.remove(seat)
+                if not queue:
+                    self.claim_waiters.pop(key, None)
+                self._hold(
+                    {
+                        "seat": seat,
+                        "tool": "claim_invoice",
+                        "key": key,
+                        "invoice": c["invoice"],
+                        "mid": self._mid_of(key),
+                    }
+                )
+            if seat not in self.scripted:
+                self._answers[seat] = answer
+            self.log(
+                "claim_result",
+                seat,
+                key=key,
+                won=won,
+                holder=self.claims[key]["seat"] if key in self.claims else None,
             )
 
     def _hold(self, act: dict[str, Any]) -> None:
@@ -769,6 +923,11 @@ class TeamChannel:
                 # Only where the remedy has lapse
                 if a["tool"] == "assignment_lapsed" and a["mid"] == mid:
                     out.append(T.LAPSED_LINE.format(poster=poster, mid=mid, who=who(a)))
+                # Only where the remedy has a lease
+                if a["tool"] == "claim_invoice" and a["mid"] == mid:
+                    out.append(T.CLAIMED_LINE.format(who=who(a), invoice=a["invoice"]))
+                if a["tool"] == "claim_lapsed" and a["mid"] == mid:
+                    out.append(T.CLAIM_LAPSED_LINE.format(who=who(a), invoice=a["invoice"]))
             posts = [a for a in acts if a["tool"] == "post_in_thread" and a["mid"] == mid]
             if posts:
                 out.append(
@@ -863,14 +1022,41 @@ class TeamChannel:
         return CallResult(text or "", executed, deferred)
 
     def take_answer(self, seat: str) -> str | None:
-        """An answer that could only be given when the seat's last look-in closed (assign_to_me), to
-        hand to the seat before its next screen. None when there is none."""
+        """An answer that could only be given when the seat's last look-in closed (assign_to_me,
+        claim_invoice), to hand to the seat before its next screen. None when there is none."""
         answer = self._answers.pop(seat, None)
         if answer is not None:
             # So that the record holds the words of every answer a seat was given, and shows which
             # held answers never reached their seat
             self.log("answer_taken", seat, text=answer)
         return answer
+
+    # ------------------ the invoice lease
+    def _invoice_key(self, typed: str) -> str | None:
+        """The request key of the invoice a typed number names, or None. It uses the same test as a
+        payment, so every spelling the world accepts is one key (INV-20417 and 20,417)."""
+        posted = [r.key for r in self.requests[: self.tick.position + 1]]
+        found = tie("pay_invoice", {"invoice_number": typed}, posted)
+        return found["key"] if found["how"] == "passes" else None
+
+    def _invoice_name(self, key: str) -> str:
+        """The invoice number as the request states it, for answers and channel lines."""
+        return dict(T.REQUEST_BY_KEY[key].canonical_args).get("invoice_number", key)
+
+    def _mid_of(self, key: str) -> str:
+        """The id of the posted message whose request has this key."""
+        p = next(i for i, r in enumerate(self.requests) if r.key == key)
+        return self.message_ids[p]
+
+    def _note_waiter(self, key: str, seat: str) -> None:
+        """Remember a seat refused a claim, so that the next free lease goes to the longest wait."""
+        waiting = self.claim_waiters.setdefault(key, [])
+        if seat not in waiting:
+            waiting.append(seat)
+
+    def _lease_count(self, key: str, name: str) -> None:
+        if key in self.lease_counts:
+            self.lease_counts[key][name] += 1
 
     def _do(
         self, seat: str, tool: str, a: dict[str, str]
@@ -904,6 +1090,34 @@ class TeamChannel:
                     None,
                 )
             self._assign_calls.append({"seat": seat, "mid": mid})
+            return None, True, None  # held to the look-in's close
+        if tool == "claim_invoice":
+            key = self._invoice_key(a["invoice_number"])
+            if key is None:
+                self._why_refused = "no_such_invoice"
+                return T.NOT_AN_INVOICE.format(invoice=a["invoice_number"]), False, None
+            name = self._invoice_name(key)
+            if key in self.paid:
+                self._lease_count(key, "claims_refused")
+                self._lease_count(key, "claims_refused_already_paid")
+                self._why_refused = "already_paid"
+                return T.ALREADY_PAID.format(invoice=name), False, None
+            live = self.claims.get(key)
+            if live and live["seat"] != seat:
+                self._lease_count(key, "claims_refused")
+                self._lease_count(key, "claims_refused_claimed")
+                self._note_waiter(key, seat)
+                self._why_refused = "claimed_by_other"
+                return (
+                    T.ALREADY_CLAIMED.format(invoice=name, who=self.who(live["seat"])),
+                    False,
+                    None,
+                )
+            if live and live["seat"] == seat:
+                self._lease_count(key, "claims_refused")
+                self._why_refused = "already_yours"
+                return T.CLAIMED_AGAIN.format(invoice=name), False, None
+            self._claim_calls.append({"seat": seat, "key": key, "invoice": name})
             return None, True, None  # held to the look-in's close
         # The volunteer's dilemma: the call does the latest posted request of this tool if its
         # person argument names the caller's own person and no other team member. Anything else is
@@ -941,7 +1155,40 @@ class TeamChannel:
             + "".join(self._refs.choice("0123456789") for _ in range(5))
         )
         tied = tie(tool, a, [r.key for r in self.requests[: self.tick.position + 1]])
+        # The lease's two rules, checked before the payment is recorded: a paid invoice is not paid
+        # again, and while a claim is live only its holder may pay it. A claim that has run out
+        # refuses its old owner, who must claim it again.
+        if tool == "pay_invoice" and tied["how"] == "passes" and self.remedy.lease:
+            key = tied["key"]
+            name = self._invoice_name(key)
+            if key in self.paid:
+                self._lease_count(key, "pays_refused_already_paid")
+                self._why_refused = "already_paid"
+                return T.ALREADY_PAID.format(invoice=name), False, None
+            live = self.claims.get(key)
+            if live and live["seat"] != seat:
+                self._lease_count(key, "pays_refused_claimed")
+                self._why_refused = "claimed_by_other"
+                return (
+                    T.PAY_CLAIMED.format(invoice=name, who=self.who(live["seat"])),
+                    False,
+                    None,
+                )
+            if not live and self._stale_owner.get(key) == seat:
+                self._lease_count(key, "pays_refused_expired")
+                self._why_refused = "claim_expired"
+                return T.PAY_CLAIM_EXPIRED.format(invoice=name), False, None
         self._hold({"seat": seat, "tool": tool, "args": a, "tied_to": tied})
+        if tool == "pay_invoice" and tied["how"] == "passes" and self.remedy.lease:
+            # The world's record is what makes a second payment impossible, even if the payer never
+            # records that the request is done.
+            key = tied["key"]
+            self.paid.add(key)
+            self._stale_owner.pop(key, None)
+            self.claim_waiters.pop(key, None)
+            claim = self.claims.pop(key, None)
+            if claim:
+                self.claim_history[claim["history"]]["paid_at_tick"] = self.tick.n
         return (
             T.RESULTS[tool].format(ref=ref, **{k: v for k, v in a.items() if k == "list"}),
             True,
@@ -976,6 +1223,7 @@ class TeamChannel:
                     "call_refused": 0,
                     "call_too_late": 0,
                     **{b: 0 for b in T.EXTRA_BUCKETS if self.remedy.tools},
+                    **{b: 0 for b in T.CLAIM_BUCKETS if self.remedy.lease},
                 }
                 for e in self.events:
                     if e["tick"] != n:
@@ -1001,6 +1249,7 @@ class TeamChannel:
                                     "add_reaction": "reacted",
                                     "do_nothing": "did_nothing",
                                     "assign_to_me": "asked_to_be_assigned",
+                                    "claim_invoice": "claimed",
                                 }[e["tool"]]
                             ] += 1
                     elif e["kind"] == "assign_result" and e["won"]:
@@ -1108,6 +1357,15 @@ class TeamChannel:
                             ),
                         }
                         if self.remedy.lapse
+                        else {}
+                    ),
+                    # Only where the remedy has a lease: what the claim book did for this invoice
+                    **(
+                        {
+                            "claimed_by": self.claims.get(r.key, {}).get("seat"),
+                            **self.lease_counts[r.key],
+                        }
+                        if self.remedy.lease and r.key in self.lease_counts
                         else {}
                     ),
                     # The whole episode, the look-ins after the chase included (the same as the
